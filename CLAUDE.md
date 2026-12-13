@@ -25,26 +25,6 @@ Before committing any change:
 2. **Run the native tests** — `cmake -S test -B test/build && cmake --build test/build && ./test/build/test_logic` — CI runs these as a blocking job. The host build uses `-Wall -Wextra -Werror`.
 3. **Update `CHANGELOG.md`** — add an entry under today's date (see style below).
 
-Never skip these steps. If there is no ESP-IDF toolchain where you work, say so
-and let the PR's CI build be the check — never claim a firmware build you did
-not run.
-
-### CI/CD
-
-[.github/workflows/build.yaml](.github/workflows/build.yaml) runs on every PR
-and on pushes to `main`:
-
-| Job | What it does |
-|-----|--------------|
-| `build` | `idf.py build && idf.py size` for `esp32` via `espressif/esp-idf-ci-action` (`esp_idf_version: v6.1`), then merges a flashable image and uploads the `firmware-esp32` artifact |
-| `test` | Host-native Unity tests — no ESP-IDF needed |
-
-- **The IDF version is pinned in two places** — `esp_idf_version:` and the
-  `idf:` range in [main/idf_component.yml](main/idf_component.yml). Bump both
-  together and update the ccache `key:`.
-- `managed_components/` is cached on `dependencies.lock` + `main/idf_component.yml`.
-  `dependencies.lock` is committed; commit it again whenever a build updates it.
-
 ### Writing CHANGELOG entries
 
 Chronological by date, newest first, no
@@ -70,33 +50,9 @@ With an EIM install, `export.sh` leaves the Xtensa compiler off the path
 ("xtensa-esp32-elf-gcc is not a full path"); use the activation script.
 `idf.py` is then a shell function, so it can't be wrapped in `timeout`.
 
-Entry point is `app_main()` in [main/app_main.cpp](main/app_main.cpp).
-
 ## Code Organisation
 
-| File | Purpose | Host-tested |
-|------|---------|-------------|
-| `main/miot_protocol.h/.cpp` | MIoT values (`Value`), tokenizer, ID parsing | yes |
-| `main/miot_queue.h/.cpp` | Commands waiting for the MCU's `get_down`: FIFO, set-merge, get-dedupe, bounded | yes |
-| `main/miot_session.h/.cpp` | One MCU line in → one reply out; hooks for properties, set failures, events, `restore`, `net`, `time`, `mac` | yes |
-| `main/purifier_model.h/.cpp` | Per-model `Profile`s (3H, 3C), model detection/decision rules, tracked `State`, all MIoT ↔ Matter conversions (the tables in docs/MATTER_MAPPING.md) | yes |
-| `main/wifi_diag.h/.cpp` | Wi-Fi disconnect reason / security-mode names (ESP-IDF v6.1 values), hints, repeat filter | yes |
-| `main/ota_policy.h/.cpp` | Keep/roll-back decision for a new image, update-token check | yes |
-| `main/ota_server.h/.cpp` | HTTP update server (`GET /`, `POST /ota`), image verification after an update | no |
-| `main/wifi_events.h/.cpp` | Logs station connects/disconnects via `wifi_diag` (the CHIP SDK log level hides them); registered after `esp_matter::start()` | no |
-| `main/purifier_link.h/.cpp` | UART2 driver + link task: line framing, session under a recursive mutex, 30 s poll, 60 s heartbeat, MCU-silence detection | no |
-| `main/matter_setup.h/.cpp` | Node + endpoints, Fan Control / HEPA delegates, state → cluster refresh on the CHIP task, commissioning + Wi-Fi events, SNTP | no |
-| `main/app_main.cpp` | Boot order (boot_diag → link → model choice → Matter), remembered model in NVS, restart on a model change, `restore` timer, heap log loop | no |
-| `main/boot_diag.h/.cpp` | Reset reason, boot streak, Matter-start fault counter → wipe Matter NVS | no |
-| `main/app_config.h` | Tunable constants | — |
-| `main/board_pins.h` | UART number and pins | — |
-| `main/device_identity.h/.cpp` | Pairing passcode/discriminator rules (constexpr), device name from menuconfig or model | yes |
-| `main/commissionable_data.h/.cpp` | Matter `CommissionableDataProvider` serving the menuconfig pairing code; derives the SPAKE2+ verifier | no |
-| `main/chip_project_config.h` | Basic Information strings | — |
-| `tools/mcu_sim.py` | STM32 simulator for a devkit (`--model mb3`/`mb4`, `--silent-model`) | — |
-
-Keep protocol and mapping logic in the host-tested files; the ESP-only files
-should stay thin glue.
+Protocol, model and mapping logic live in the host-tested files (`miot_*`, `purifier_model`, `wifi_diag`, `ota_policy`, `device_identity`; see `test/`). ESP-only files (`purifier_link`, `matter_setup`, `ota_server`, `wifi_events`, `commissionable_data`, `boot_diag`, `app_main`) stay thin glue. Entry point: `app_main()`.
 
 ## Supported Models
 
@@ -155,15 +111,10 @@ A unit is always the same model, so its IDs never shift; a new endpoint for
 one model must not renumber the other model's.
 `CONFIG_ESP_MATTER_MAX_DYNAMIC_ENDPOINT_COUNT=6` (root + 4 + headroom).
 
-- **Code-driven clusters.** In esp_matter 1.6 Fan Control, HEPA Filter
-  Monitoring, Air Quality, Temperature and Relative Humidity Measurement are
-  served by cluster objects in the data-model provider registry.
-  `attribute::update()` on them is silently ignored — set values on the
-  objects (`FanControl::FindClusterOnEndpoint`, `ResourceMonitoring::GetClusterInstance`,
-  `find_cluster<>()`). **PM2.5 Concentration Measurement is still
-  attribute-store backed**, so `attribute::update()` is right there.
-- **Measured-value ranges** must be set on every measurement endpoint (config
-  default 0..0 rejects everything).
+- **Code-driven vs store-backed**: Fan Control, HEPA, Air Quality, Temperature
+  and Humidity are code-driven (`FanControl::FindClusterOnEndpoint`,
+  `ResourceMonitoring::GetClusterInstance`, `find_cluster<>()`). **PM2.5 is
+  still store-backed**, so `attribute::update()` is right there.
 - **Features are added before `esp_matter::start()`.** The code-driven objects
   read the feature map once, when the server starts.
 - **Delegates are attached twice**: in the endpoint config and again in
@@ -204,8 +155,6 @@ one model must not renumber the other model's.
   Deriving it from the rpm makes the slider snap back.
 - **3C air quality** is derived from PM2.5 (`air_quality_from_pm25()`), so a
   PM2.5 change on the 3C also raises `CHANGED_AIR_QUALITY`.
-- **Null attributes during commissioning.** `kServerReady` pushes everything
-  the MCU has reported so far, so a controller's first read isn't null.
 
 ## MIoT Protocol Quirks — Do Not Break
 
@@ -244,9 +193,6 @@ one model must not renumber the other model's.
   right after commissioning the first join can therefore still fail once.
   Fallback if a router misbehaves anyway: `CONFIG_ESP_WIFI_ENABLE_WPA3_SAE=n`
   (WPA2 only, works on that FRITZ!Box).
-- **`sdkconfig.defaults` changes need a fresh `sdkconfig`**: an existing
-  `sdkconfig` wins over the defaults file. Delete it (and `build/`) after
-  changing defaults.
 - **No power management / light sleep** — mains powered; don't add PM locks.
 - **Partition table**: [partitions_4mb.csv](partitions_4mb.csv), two app slots
   (`ota_0`, `ota_1`, 0x1F0000 each) for updates over Wi-Fi. `nvs` (Wi-Fi,
